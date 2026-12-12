@@ -1,0 +1,45 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build CampusFind",
+			"type": "shell",
+			"command": "npm.cmd run build",
+			"args": [],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Install CampusFind dependencies",
+			"type": "shell",
+			"command": "npm.cmd install",
+			"args": [],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Audit CampusFind dependencies",
+			"type": "shell",
+			"command": "npm.cmd audit",
+			"args": [],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Start CampusFind dev server",
+			"type": "shell",
+			"command": "npm.cmd run dev -- --host 127.0.0.1",
+			"args": [],
+			"isBackground": true,
+			"problemMatcher": {
+				"pattern": { "regexp": ".*" },
+				"background": {
+					"activeOnStart": true,
+					"beginsPattern": "VITE v",
+					"endsPattern": "http://127.0.0.1:5173/"
+				}
+			}
+		}
+	]
+}
