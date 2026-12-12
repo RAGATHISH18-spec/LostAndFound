@@ -20,9 +20,34 @@ The login screen can fill either demo account for you. Registration and staff re
 
 Use the floating sun/moon control to switch between light and dark themes. Your theme preference is saved in the browser.
 
-## Backend integration
+## Backend integration (MongoDB + Express + Socket.IO)
 
-Copy `.env.example` to `.env.local` and set `VITE_API_URL` and `VITE_SOCKET_URL` for the Express API and Socket.IO server. With `VITE_API_URL` set, item tables call `GET /items` with `kind`, `page`, `limit`, `search`, `category`, `status`, and `sort` query parameters. The endpoint should return `{ "items": [], "total": 0 }`. The Axios instance and paginated item-fetch helper are in `src/api.js`. Replace the demo state handlers in `src/App.jsx` with API calls as the remaining backend endpoints are defined. Do not put secrets in Vite environment variables; values prefixed with `VITE_` are exposed to the browser.
+The MongoDB backend lives in `server/` (`Express`, `Mongoose`, `Socket.IO`, `bcryptjs`, `jsonwebtoken`, `multer`).
+
+1. Ensure MongoDB is running locally (default `mongodb://127.0.0.1:27017/campusfind`) or set `MONGODB_URI` in `server/.env` (copy from `server/.env.example`).
+2. Install and start the backend:
+
+```sh
+cd server
+npm install
+npm run seed   # optional: server also auto-seeds empty databases on startup when AUTO_SEED=true
+npm run dev
+```
+
+3. Ensure `LOSTFIND/.env.local` has:
+
+```sh
+VITE_API_URL=http://localhost:5000/api
+VITE_SOCKET_URL=http://localhost:5000
+```
+
+4. Start the frontend from `LOSTFIND/`:
+
+```sh
+npm run dev
+```
+
+The backend exposes `/api/health`, `/api/auth/*`, `/api/items` (including `/api/items/matches`), `/api/claims`, `/api/notifications`, `/api/dashboard`, and `/api/upload`, plus real-time Socket.IO `"notification"` events. Do not put secrets in Vite environment variables; values prefixed with `VITE_` are exposed to the browser.
 
 ## Included flows
 

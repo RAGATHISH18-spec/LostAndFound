@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useMemo, useState } from "react";
-import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
+import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -13,7 +13,30 @@ import {
   Smartphone, ArrowUpRight, BadgeCheck, Inbox, ImagePlus,
 } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { connectNotifications, fetchItems, hasApiConfig } from "./api";
+import {
+  connectNotifications,
+  createClaim,
+  createItem,
+  deleteItem,
+  fetchClaims,
+  fetchCurrentUser,
+  fetchDashboard,
+  fetchItemById,
+  fetchItems,
+  fetchMatches,
+  fetchNotifications,
+  hasApiConfig,
+  loginUser,
+  markAllNotificationsRead,
+  markNotificationRead,
+  registerUser,
+  requestPasswordReset,
+  submitPasswordReset,
+  updateClaimStatus,
+  updateItem,
+  updateUserProfile,
+  uploadImageFile,
+} from "./api";
 import { monthlyReports, seedClaims, seedFoundItems, seedLostItems, seedNotifications } from "./data";
 
 const categories = ["Electronics", "Accessories", "Books & Notes", "Clothing", "Keys & Cards", "Other"];
@@ -32,14 +55,40 @@ function readStorage(key, fallback) {
   }
 }
 
+function getErrorMessage(error, fallback) {
+  return error?.response?.data?.message || error?.message || fallback;
+}
+
 function App() {
   const [user, setUser] = useState(() => readStorage("campusfind-user", null));
-  const [lostItems, setLostItems] = useState(() => readStorage("campusfind-lost", seedLostItems));
-  const [foundItems, setFoundItems] = useState(() => readStorage("campusfind-found", seedFoundItems));
-  const [claims, setClaims] = useState(() => readStorage("campusfind-claims", seedClaims));
-  const [notifications, setNotifications] = useState(() => readStorage("campusfind-notifications", seedNotifications));
+  const [lostItems, setLostItems] = useState(() => (hasApiConfig ? [] : readStorage("campusfind-lost", seedLostItems)));
+  const [foundItems, setFoundItems] = useState(() => (hasApiConfig ? [] : readStorage("campusfind-found", seedFoundItems)));
+  const [matches, setMatches] = useState(() => (hasApiConfig ? [] : seedFoundItems.filter((item) => item.match > 0)));
+  const [claims, setClaims] = useState(() => (hasApiConfig ? [] : readStorage("campusfind-claims", seedClaims)));
+  const [notifications, setNotifications] = useState(() => (hasApiConfig ? [] : readStorage("campusfind-notifications", seedNotifications)));
+  const [dashboardData, setDashboardData] = useState({ stats: null, monthlyReports });
   const [theme, setTheme] = useState(() => readStorage("campusfind-theme", "light") === "dark" ? "dark" : "light");
-  const location = useLocation();
+
+  const loadWorkspaceData = async () => {
+    if (!hasApiConfig) return;
+    const [lostRes, foundRes, matchesRes, claimsRes, notificationsRes, dashboardRes] = await Promise.all([
+      fetchItems({ kind: "lost", page: 1, limit: 50 }),
+      fetchItems({ kind: "found", page: 1, limit: 50 }),
+      fetchMatches(),
+      fetchClaims(),
+      fetchNotifications(),
+      fetchDashboard(),
+    ]);
+    setLostItems(lostRes.items || []);
+    setFoundItems(foundRes.items || []);
+    setMatches(matchesRes || []);
+    setClaims(claimsRes || []);
+    setNotifications(notificationsRes || []);
+    setDashboardData({
+      stats: dashboardRes?.stats || null,
+      monthlyReports: dashboardRes?.monthlyReports?.length ? dashboardRes.monthlyReports : monthlyReports,
+    });
+  };
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -47,16 +96,82 @@ function App() {
     localStorage.setItem("campusfind-theme", JSON.stringify(theme));
   }, [theme]);
   useEffect(() => localStorage.setItem("campusfind-user", JSON.stringify(user)), [user]);
-  useEffect(() => localStorage.setItem("campusfind-lost", JSON.stringify(lostItems)), [lostItems]);
-  useEffect(() => localStorage.setItem("campusfind-found", JSON.stringify(foundItems)), [foundItems]);
-  useEffect(() => localStorage.setItem("campusfind-claims", JSON.stringify(claims)), [claims]);
-  useEffect(() => localStorage.setItem("campusfind-notifications", JSON.stringify(notifications)), [notifications]);
-  useEffect(() => connectNotifications((item) => {
-    setNotifications((current) => [{ id: Date.now(), title: item.title || "New CampusFind update", body: item.message || "", time: "Just now", unread: true, icon: "match" }, ...current]);
-    toast.success(item.title || "You have a new notification");
-  }), []);
+  useEffect(() => {
+    if (!hasApiConfig) localStorage.setItem("campusfind-lost", JSON.stringify(lostItems));
+  }, [lostItems]);
+  useEffect(() => {
+    if (!hasApiConfig) localStorage.setItem("campusfind-found", JSON.stringify(foundItems));
+  }, [foundItems]);
+  useEffect(() => {
+    if (!hasApiConfig) localStorage.setItem("campusfind-claims", JSON.stringify(claims));
+  }, [claims]);
+  useEffect(() => {
+    if (!hasApiConfig) localStorage.setItem("campusfind-notifications", JSON.stringify(notifications));
+  }, [notifications]);
 
-  const signIn = (values, role = "student", account) => {
+  useEffect(() => {
+    if (!hasApiConfig) return;
+    const token = localStorage.getItem("campusfind-token");
+    if (!token) {
+      setUser(null);
+      return;
+    }
+    let active = true;
+    fetchCurrentUser()
+      .then((currentUser) => {
+        if (!active) return;
+        setUser(currentUser);
+        return loadWorkspaceData();
+      })
+      .catch(() => {
+        if (!active) return;
+        localStorage.removeItem("campusfind-token");
+        setUser(null);
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (hasApiConfig && !user) return undefined;
+    return connectNotifications((item) => {
+      const nextNotification = {
+        id: item.id || Date.now(),
+        title: item.title || "New CampusFind update",
+        body: item.body || item.message || "",
+        time: item.time || "Just now",
+        unread: true,
+        icon: item.icon || "match",
+      };
+      setNotifications((current) =>
+        current.some((entry) => entry.id === nextNotification.id)
+          ? current
+          : [nextNotification, ...current]
+      );
+      toast.success(nextNotification.title);
+    });
+  }, [user?.id]);
+
+  const signIn = async (values, role = "student", account, mode = "login") => {
+    if (hasApiConfig) {
+      const result = mode === "register"
+        ? await registerUser({
+            name: values.name,
+            email: values.email,
+            phone: values.phone,
+            role,
+            password: values.password,
+          })
+        : await loginUser({
+            email: values.email,
+            password: values.password,
+          });
+      localStorage.setItem("campusfind-token", result.token);
+      setUser(result.user);
+      await loadWorkspaceData();
+      toast.success(`Welcome to CampusFind, ${result.user.name.split(" ")[0]}!`);
+      return result.user;
+    }
+
     const nextUser = {
       ...initialUser,
       name: values.name || account?.name || initialUser.name,
@@ -67,37 +182,160 @@ function App() {
     setUser(nextUser);
     localStorage.setItem("campusfind-token", "demo-token");
     toast.success(`Welcome to CampusFind, ${nextUser.name.split(" ")[0]}!`);
+    return nextUser;
   };
+
   const signOut = () => {
     setUser(null);
     localStorage.removeItem("campusfind-token");
+    if (hasApiConfig) {
+      setLostItems([]);
+      setFoundItems([]);
+      setMatches([]);
+      setClaims([]);
+      setNotifications([]);
+      setDashboardData({ stats: null, monthlyReports });
+    }
     toast.success("You’ve been signed out");
   };
+
   const toggleTheme = () => setTheme((current) => current === "light" ? "dark" : "light");
-  const addLostItem = (item) => {
+
+  const addLostItem = async (item) => {
+    if (hasApiConfig) {
+      const created = await createItem({ ...item, kind: "lost" });
+      await loadWorkspaceData();
+      toast.success("Your lost item report is live");
+      return created;
+    }
     const next = { ...item, id: `L-${Math.floor(2000 + Math.random() * 8000)}`, status: "Searching", image: item.image || seedLostItems[0].image };
     setLostItems((items) => [next, ...items]);
     toast.success("Your lost item report is live");
+    return next;
   };
-  const addFoundItem = (item) => {
+
+  const addFoundItem = async (item) => {
+    if (hasApiConfig) {
+      const created = await createItem({ ...item, kind: "found" });
+      await loadWorkspaceData();
+      toast.success("Found item added to the campus inventory");
+      return created;
+    }
     const next = { ...item, id: `F-${Math.floor(3000 + Math.random() * 8000)}`, status: "Available", match: 0, image: item.image || seedFoundItems[0].image };
     setFoundItems((items) => [next, ...items]);
     toast.success("Found item added to the campus inventory");
+    return next;
   };
-  const updateLostItem = (id, changes) => {
+
+  const updateLostItem = async (id, changes) => {
+    if (hasApiConfig) {
+      const updated = await updateItem(id, changes);
+      await loadWorkspaceData();
+      toast.success("Lost item report updated");
+      return updated;
+    }
     setLostItems((items) => items.map((item) => item.id === id ? { ...item, ...changes } : item));
     toast.success("Lost item report updated");
   };
-  const updateFoundItem = (id, changes) => {
+
+  const updateFoundItem = async (id, changes) => {
+    if (hasApiConfig) {
+      const updated = await updateItem(id, changes);
+      await loadWorkspaceData();
+      toast.success("Found item details updated");
+      return updated;
+    }
     setFoundItems((items) => items.map((item) => item.id === id ? { ...item, ...changes } : item));
     toast.success("Found item details updated");
   };
-  const submitClaim = (item) => {
-    if (claims.some((claim) => claim.itemId === item.id && claim.status === "Pending")) return toast("You already have an open claim for this item");
+
+  const removeItem = async (kind, id) => {
+    if (hasApiConfig) {
+      await deleteItem(id);
+      await loadWorkspaceData();
+      toast.success("Item report deleted");
+      return;
+    }
+    const setter = kind === "found" ? setFoundItems : setLostItems;
+    setter((current) => current.filter((item) => item.id !== id));
+    toast.success("Item report deleted");
+  };
+
+  const submitClaim = async (item) => {
+    if (claims.some((claim) => claim.itemId === item.id && claim.status === "Pending")) {
+      return toast("You already have an open claim for this item");
+    }
+    if (hasApiConfig) {
+      try {
+        await createClaim({ itemId: item.id });
+        await loadWorkspaceData();
+        toast.success("Claim submitted. Staff will review it soon.");
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not submit claim"));
+      }
+      return;
+    }
     setClaims((items) => [{ id: `C-${Math.floor(1000 + Math.random() * 8000)}`, item: item.name, itemId: item.id, submitted: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }), status: "Pending", verification: "Awaiting review", image: item.image }, ...items]);
     setFoundItems((items) => items.map((found) => found.id === item.id ? { ...found, status: "Claim pending" } : found));
     toast.success("Claim submitted. Staff will review it soon.");
   };
+
+  const reviewClaim = async (claim, status) => {
+    if (hasApiConfig) {
+      try {
+        await updateClaimStatus(claim.id, status);
+        await loadWorkspaceData();
+        toast.success(`Claim ${status.toLowerCase()}`);
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not update claim"));
+      }
+      return;
+    }
+    setClaims((items) => items.map((item) => item.id === claim.id ? { ...item, status, verification: status === "Rejected" ? "Review complete" : "Verified" } : item));
+    const itemStatus = status === "Approved" ? "Claim approved" : status === "Completed" ? "Returned" : "Available";
+    setFoundItems((items) => items.map((item) => item.id === claim.itemId ? { ...item, status: itemStatus } : item));
+    toast.success(`Claim ${status.toLowerCase()}`);
+  };
+
+  const markRead = async (id) => {
+    if (hasApiConfig) {
+      try {
+        await markNotificationRead(id);
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not update notification"));
+        return;
+      }
+    }
+    setNotifications((current) => current.map((n) => n.id === id ? { ...n, unread: false } : n));
+  };
+
+  const markAllRead = async () => {
+    if (hasApiConfig) {
+      try {
+        await markAllNotificationsRead();
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not update notifications"));
+        return;
+      }
+    }
+    setNotifications((current) => current.map((item) => ({ ...item, unread: false })));
+    toast.success("All notifications marked as read");
+  };
+
+  const saveProfile = async (changes) => {
+    if (hasApiConfig) {
+      const updated = await updateUserProfile(changes);
+      setUser(updated);
+      return updated;
+    }
+    const next = { ...user, ...changes };
+    setUser(next);
+    localStorage.setItem("campusfind-user", JSON.stringify(next));
+    return next;
+  };
+
+  const visibleMatches = hasApiConfig ? matches : foundItems.filter((item) => item.match > 0);
+  const pendingClaimsCount = claims.filter((claim) => claim.status === "Pending").length;
 
   return (
     <>
@@ -105,28 +343,28 @@ function App() {
       <ThemeToggle theme={theme} onToggle={toggleTheme} className="theme-floating" />
       <Routes>
         <Route path="/" element={<Landing />} />
-        <Route path="/login" element={<AuthPage mode="login" onSubmit={(values, role, account) => signIn(values, role, account)} />} />
-        <Route path="/register" element={<AuthPage mode="register" onSubmit={(values, role) => signIn(values, role)} />} />
-        <Route path="/register/staff" element={<AuthPage mode="register" forcedRole="staff" onSubmit={(values) => signIn(values, "staff")} />} />
+        <Route path="/login" element={<AuthPage mode="login" onSubmit={(values, role, account) => signIn(values, role, account, "login")} />} />
+        <Route path="/register" element={<AuthPage mode="register" onSubmit={(values, role) => signIn(values, role, null, "register")} />} />
+        <Route path="/register/staff" element={<AuthPage mode="register" forcedRole="staff" onSubmit={(values) => signIn(values, "staff", null, "register")} />} />
         <Route path="/forgot-password" element={<AuthPage mode="forgot" />} />
         <Route path="/reset-password" element={<AuthPage mode="reset" />} />
         <Route path="/app/*" element={
-          user ? <AppShell user={user} onSignOut={signOut} notificationCount={notifications.filter((n) => n.unread).length}>
+          user ? <AppShell user={user} onSignOut={signOut} notificationCount={notifications.filter((n) => n.unread).length} matchCount={visibleMatches.length} pendingClaimsCount={pendingClaimsCount}>
             <Routes>
-              <Route index element={<Dashboard user={user} lostItems={lostItems} foundItems={foundItems} claims={claims} notifications={notifications} />} />
-              <Route path="lost-items" element={<ItemList kind="lost" items={lostItems} setItems={setLostItems} />} />
+              <Route index element={<Dashboard user={user} lostItems={lostItems} foundItems={foundItems} matches={visibleMatches} claims={claims} notifications={notifications} dashboardData={dashboardData} />} />
+              <Route path="lost-items" element={<ItemList kind="lost" items={lostItems} onDelete={(id) => removeItem("lost", id)} />} />
               <Route path="lost-items/:id/edit" element={<ItemForm kind="lost" items={lostItems} onSubmit={addLostItem} onUpdate={updateLostItem} />} />
-              <Route path="matches" element={<Matches foundItems={foundItems} onClaim={submitClaim} />} />
-              <Route path="found-items" element={<ItemList kind="found" items={foundItems} setItems={setFoundItems} />} />
+              <Route path="matches" element={<Matches foundItems={visibleMatches} onClaim={submitClaim} />} />
+              <Route path="found-items" element={<ItemList kind="found" items={foundItems} onDelete={(id) => removeItem("found", id)} onStatusChange={(id, status) => updateFoundItem(id, { status })} />} />
               <Route path="found-items/:id/edit" element={<ItemForm kind="found" items={foundItems} onSubmit={addFoundItem} onUpdate={updateFoundItem} />} />
               <Route path="claims" element={<Claims claims={claims} />} />
-              <Route path="manage-claims" element={<ManageClaims claims={claims} setClaims={setClaims} setFoundItems={setFoundItems} />} />
+              <Route path="manage-claims" element={<ManageClaims claims={claims} onUpdateClaim={reviewClaim} />} />
               <Route path="report-lost" element={<ItemForm kind="lost" onSubmit={addLostItem} />} />
               <Route path="add-found" element={<ItemForm kind="found" onSubmit={addFoundItem} />} />
               <Route path="item/:id" element={<ItemDetails items={[...lostItems, ...foundItems]} onClaim={submitClaim} />} />
-              <Route path="notifications" element={<Notifications items={notifications} setItems={setNotifications} />} />
-              <Route path="profile" element={<Profile user={user} setUser={setUser} />} />
-              <Route path="*" element={<Dashboard user={user} lostItems={lostItems} foundItems={foundItems} claims={claims} notifications={notifications} />} />
+              <Route path="notifications" element={<Notifications items={notifications} onMarkRead={markRead} onMarkAll={markAllRead} />} />
+              <Route path="profile" element={<Profile user={user} onSaveProfile={saveProfile} />} />
+              <Route path="*" element={<Dashboard user={user} lostItems={lostItems} foundItems={foundItems} matches={visibleMatches} claims={claims} notifications={notifications} dashboardData={dashboardData} />} />
             </Routes>
           </AppShell> : <NavigateToLogin />
         } />
@@ -209,23 +447,59 @@ const authSchemas = {
 
 function AuthPage({ mode, forcedRole, onSubmit }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const title = mode === "login" ? "Welcome back" : mode === "register" ? "Create your account" : mode === "forgot" ? "Reset your password" : "Choose a new password";
   const subtitle = mode === "login" ? "Pick up where you left off." : mode === "register" ? "Join your campus community and find what’s yours." : mode === "forgot" ? "We’ll send a reset link to your campus email." : "Make it strong, memorable, and yours.";
   const { register, handleSubmit, watch, setValue, formState: { errors, isSubmitting } } = useForm({ resolver: zodResolver(authSchemas[mode]), defaultValues: { role: forcedRole || "student" } });
   const submit = async (values) => {
-    if (mode === "forgot") { toast.success("If an account exists, we’ve sent a reset link."); navigate("/login"); return; }
-    if (mode === "reset") { toast.success("Your password has been updated."); navigate("/login"); return; }
-    if (mode === "login") {
-      const account = demoAccounts.find((demo) => demo.email.toLowerCase() === values.email.toLowerCase() && demo.password === values.password);
-      if (!account) {
-        toast.error("Use a demo account below. Password: Campus123!");
+    try {
+      if (mode === "forgot") {
+        if (hasApiConfig) {
+          const result = await requestPasswordReset({ email: values.email });
+          toast.success(result.message || "If an account exists, we’ve sent a reset link.");
+          if (result.resetToken) {
+            navigate(`/reset-password?token=${encodeURIComponent(result.resetToken)}`);
+            return;
+          }
+        } else {
+          toast.success("If an account exists, we’ve sent a reset link.");
+        }
+        navigate("/login");
         return;
       }
-      onSubmit(values, account.role, account);
-    } else {
-      onSubmit(values, forcedRole || values.role);
+      if (mode === "reset") {
+        if (hasApiConfig) {
+          const token = searchParams.get("token") || "";
+          if (!token) {
+            toast.error("Missing reset token. Request a new password reset link.");
+            return;
+          }
+          const result = await submitPasswordReset({ token, password: values.password });
+          toast.success(result.message || "Your password has been updated.");
+        } else {
+          toast.success("Your password has been updated.");
+        }
+        navigate("/login");
+        return;
+      }
+      if (mode === "login") {
+        if (hasApiConfig) {
+          await onSubmit(values);
+        } else {
+          const account = demoAccounts.find((demo) => demo.email.toLowerCase() === values.email.toLowerCase() && demo.password === values.password);
+          if (!account) {
+            toast.error("Use a demo account below. Password: Campus123!");
+            return;
+          }
+          await onSubmit(values, account.role, account);
+        }
+      } else {
+        await onSubmit(values, forcedRole || values.role);
+      }
+      navigate("/app");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Authentication failed"));
     }
-    navigate("/app");
   };
   const isRegister = mode === "register";
   return <div className="auth-page"><div className="auth-visual"><div className="auth-brand"><Brand inverse /></div><div className="auth-visual-content"><span className="eyebrow light-eyebrow"><span className="eyebrow-dot"></span> CAMPUS LIFE, RECONNECTED</span><h2>Lost things have<br />a way of <em>coming home.</em></h2><p>One campus community. A thousand little reunions. Find what’s yours with CampusFind.</p><div className="auth-social-proof"><div className="avatar-stack"><span>JL</span><span>AK</span><span>MS</span></div><div><div className="trust-stars">★★★★★</div><small>Trusted by students and staff</small></div></div></div><div className="auth-bottom"><span>© 2026 CampusFind</span><span>Privacy · Terms</span></div><div className="auth-deco deco-a"></div><div className="auth-deco deco-b"></div></div><div className="auth-main"><div className="auth-mobile-brand"><Brand /></div><div className="auth-form-wrap"><Link to="/" className="back-link"><ArrowLeft size={15} /> Back to home</Link><span className="auth-heading-icon">{mode === "login" ? <KeyRound /> : mode === "register" ? <UserRound /> : <LockKeyhole />}</span><h1>{title}</h1><p className="auth-subtitle">{subtitle}</p>
@@ -240,7 +514,7 @@ function AuthPage({ mode, forcedRole, onSubmit }) {
       {(mode === "register" || mode === "reset") && <Field label="Confirm password" placeholder="Re-enter your password" type="password" icon={<KeyRound size={16} />} error={errors.confirmPassword?.message} {...register("confirmPassword")} />}
       <button className="btn btn-primary auth-submit" disabled={isSubmitting}>{isSubmitting ? <span className="spinner"></span> : mode === "login" ? <>Log in <ArrowRight size={16} /></> : mode === "register" ? <>Create account <ArrowRight size={16} /></> : <>Continue <ArrowRight size={16} /></>}</button>
     </form>
-    {mode === "login" && <div className="demo-accounts"><div><b>Explore with a demo account</b><small>Demo only — no backend required. Password: <code>Campus123!</code></small></div><div className="demo-account-actions">{demoAccounts.map((account) => <button className="btn btn-outline" type="button" key={account.role} onClick={() => { setValue("email", account.email); setValue("password", account.password); }}>{account.role === "student" ? <UserRound size={14} /> : <Users size={14} />} Fill {account.role} login</button>)}</div></div>}
+    {mode === "login" && <div className="demo-accounts"><div><b>Explore with a demo account</b><small>{hasApiConfig ? "Seeded MongoDB accounts" : "Demo only — no backend required"}. Password: <code>Campus123!</code></small></div><div className="demo-account-actions">{demoAccounts.map((account) => <button className="btn btn-outline" type="button" key={account.role} onClick={() => { setValue("email", account.email); setValue("password", account.password); }}>{account.role === "student" ? <UserRound size={14} /> : <Users size={14} />} Fill {account.role} login</button>)}</div></div>}
     <div className="auth-switch">{isRegister ? <>Already have an account? <Link to="/login">Log in</Link></> : mode === "login" ? <>New to CampusFind? <Link to="/register">Create an account</Link></> : <>Remembered it? <Link to="/login">Back to log in</Link></>}</div>
     <div className="security-note"><ShieldCheck size={14} /> Your information stays private and secure.</div>
     </div></div></div>;
@@ -250,17 +524,17 @@ const Field = forwardRef(function Field({ label, icon, error, className = "", ..
   return <div className={`field ${className}`}>{label && <label htmlFor={props.name}>{label}</label>}<div className={`input-wrap ${error ? "input-error" : ""}`}>{icon && <span>{icon}</span>}<input id={props.name} {...props} ref={ref} />{props.type === "password" && <span className="password-lock"><LockKeyhole size={15} /></span>}</div>{error && <small className="field-error">{error}</small>}</div>;
 });
 
-function AppShell({ user, onSignOut, notificationCount, children }) {
+function AppShell({ user, onSignOut, notificationCount, matchCount = 0, pendingClaimsCount = 0, children }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const staff = user.role === "staff";
   const pageTitles = { "/app": "Overview", "/app/lost-items": "My lost items", "/app/matches": "Possible matches", "/app/found-items": "Found items", "/app/claims": "My claims", "/app/manage-claims": "Manage claims", "/app/report-lost": "Report a lost item", "/app/add-found": "Add a found item", "/app/notifications": "Notifications", "/app/profile": "My profile" };
   const title = pageTitles[location.pathname] || (location.pathname.startsWith("/app/item/") ? "Item details" : "Overview");
   const nav = staff ? [
-    { label: "WORKSPACE", links: [{ to: "/app", text: "Overview", icon: LayoutDashboard }, { to: "/app/found-items", text: "Found items", icon: Package, count: null }, { to: "/app/manage-claims", text: "Manage claims", icon: ClipboardCheck, count: 2 }] },
+    { label: "WORKSPACE", links: [{ to: "/app", text: "Overview", icon: LayoutDashboard }, { to: "/app/found-items", text: "Found items", icon: Package, count: null }, { to: "/app/manage-claims", text: "Manage claims", icon: ClipboardCheck, count: pendingClaimsCount || null }] },
     { label: "ACCOUNT", links: [{ to: "/app/notifications", text: "Notifications", icon: Bell, count: notificationCount || null }, { to: "/app/profile", text: "My profile", icon: UserRound }] },
   ] : [
-    { label: "WORKSPACE", links: [{ to: "/app", text: "Overview", icon: LayoutDashboard }, { to: "/app/lost-items", text: "My lost items", icon: Package }, { to: "/app/matches", text: "Possible matches", icon: Sparkles, count: 2 }, { to: "/app/claims", text: "My claims", icon: ClipboardCheck }] },
+    { label: "WORKSPACE", links: [{ to: "/app", text: "Overview", icon: LayoutDashboard }, { to: "/app/lost-items", text: "My lost items", icon: Package }, { to: "/app/matches", text: "Possible matches", icon: Sparkles, count: matchCount || null }, { to: "/app/claims", text: "My claims", icon: ClipboardCheck }] },
     { label: "ACCOUNT", links: [{ to: "/app/notifications", text: "Notifications", icon: Bell, count: notificationCount || null }, { to: "/app/profile", text: "My profile", icon: UserRound }] },
   ];
   return <div className="app-shell"><aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}><div className="sidebar-brand"><Brand /><button className="mobile-close" onClick={() => setMobileOpen(false)} aria-label="Close menu"><X size={20} /></button></div><div className="workspace-switch"><span className="workspace-icon">N</span><div><b>Northwood University</b><small>{staff ? "Staff workspace" : "Student workspace"}</small></div><ChevronDown size={15} /></div><nav className="sidebar-nav">{nav.map((section) => <div className="nav-section" key={section.label}><span className="nav-section-label">{section.label}</span>{section.links.map(({ to, text, icon: Icon, count }) => <NavLink key={to} to={to} end={to === "/app"} onClick={() => setMobileOpen(false)} className={({ isActive }) => `side-link ${isActive ? "active" : ""}`}><Icon size={18} strokeWidth={1.9} /><span>{text}</span>{count > 0 && <span className="nav-count">{count}</span>}</NavLink>)}</div>)}</nav><div className="sidebar-help"><div className="help-icon"><CircleHelp size={17} /></div><div><b>Need a hand?</b><small>We’re here to help.</small><a href="mailto:help@campusfind.edu">Visit help center <ArrowRight size={12} /></a></div></div><div className="sidebar-profile"><Avatar user={user} className="profile-avatar" /><div className="profile-meta"><b>{user.name}</b><small>{user.email}</small></div><button className="icon-btn" onClick={onSignOut} title="Sign out"><LogOut size={17} /></button></div></aside><div className="mobile-scrim" onClick={() => setMobileOpen(false)}></div><main className="main-panel"><header className="app-header"><div className="header-left"><button className="menu-toggle" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={21} /></button><div className="breadcrumbs"><span>CampusFind</span><ChevronRight size={14} /><b>{title}</b></div></div><div className="header-actions"><div className="header-campus"><span className="campus-dot"></span> Northwood University <ChevronDown size={14} /></div><Link to="/app/notifications" className="header-bell" aria-label="Notifications"><Bell size={19} />{notificationCount > 0 && <i></i>}</Link><Link to="/app/profile" className="header-avatar"><Avatar user={user} className="header-avatar-inner" /></Link></div></header><div className="page-content">{children}</div><footer className="app-footer"><span>© 2026 CampusFind</span><span>Made for campus communities <Heart size={12} fill="currentColor" /></span></footer></main></div>;
@@ -274,38 +548,50 @@ function StatCard({ title, value, note, icon: Icon, tone = "blue", trend }) {
   return <article className="stat-card"><div className="stat-top"><span className={`stat-icon ${tone}`}><Icon size={19} /></span>{trend && <span className="stat-trend"><ArrowUpRight size={13} /> {trend}</span>}</div><div className="stat-value">{value}</div><div className="stat-title">{title}</div><div className="stat-note">{note}</div></article>;
 }
 
-function Dashboard({ user, lostItems, foundItems, claims, notifications }) {
+function Dashboard({ user, lostItems, foundItems, matches, claims, notifications, dashboardData }) {
   const staff = user.role === "staff";
-  return staff ? <StaffDashboard user={user} foundItems={foundItems} claims={claims} /> : <StudentDashboard user={user} lostItems={lostItems} foundItems={foundItems} claims={claims} notifications={notifications} />;
+  return staff ? <StaffDashboard user={user} foundItems={foundItems} claims={claims} dashboardData={dashboardData} /> : <StudentDashboard user={user} lostItems={lostItems} matches={matches} claims={claims} notifications={notifications} dashboardData={dashboardData} />;
 }
 
-function StudentDashboard({ user, lostItems, foundItems, claims, notifications }) {
+function StudentDashboard({ user, lostItems, matches, claims, notifications, dashboardData }) {
   const activeClaims = claims.filter((claim) => claim.status === "Pending").length;
-  const matched = foundItems.filter((item) => item.match > 70);
+  const matched = matches || [];
+  const reunited = hasApiConfig ? (dashboardData?.stats?.userReturnedCount ?? 0) : 4;
   return <><PageTitle eyebrow="MONDAY, NOVEMBER 2, 2026" title={`Good morning, ${user.name.split(" ")[0]}`} description="Here’s what’s happening with your items today." action={<Link className="btn btn-primary" to="/app/report-lost"><Plus size={17} /> Report an item</Link>} />
-    <div className="stat-grid"><StatCard title="Lost reports" value={lostItems.length.toString().padStart(2, "0")} note="Across your campus" icon={Package} tone="blue" trend="2 this month" /><StatCard title="Possible matches" value={matched.length.toString().padStart(2, "0")} note="A few things look familiar" icon={Sparkles} tone="violet" /><StatCard title="Pending claims" value={activeClaims.toString().padStart(2, "0")} note={activeClaims ? "Waiting for review" : "All caught up"} icon={Clock3} tone="amber" /><StatCard title="Reunited" value="04" note="Items back where they belong" icon={Heart} tone="green" trend="Great work!" /></div>
+    <div className="stat-grid"><StatCard title="Lost reports" value={lostItems.length.toString().padStart(2, "0")} note="Across your campus" icon={Package} tone="blue" trend="Active" /><StatCard title="Possible matches" value={matched.length.toString().padStart(2, "0")} note="A few things look familiar" icon={Sparkles} tone="violet" /><StatCard title="Pending claims" value={activeClaims.toString().padStart(2, "0")} note={activeClaims ? "Waiting for review" : "All caught up"} icon={Clock3} tone="amber" /><StatCard title="Reunited" value={reunited.toString().padStart(2, "0")} note="Items back where they belong" icon={Heart} tone="green" trend="Great work!" /></div>
     <div className="dashboard-grid"><section className="panel recent-panel"><div className="panel-heading"><div><h2>Your recent reports</h2><p>Keep track of everything you’ve reported.</p></div><Link className="text-link" to="/app/lost-items">View all <ArrowRight size={14} /></Link></div><div className="compact-list">{lostItems.slice(0, 3).map((item) => <Link className="compact-item" to={`/app/item/${item.id}`} key={item.id}><img src={item.image} alt="" /><div className="compact-main"><b>{item.name}</b><small><MapPin size={12} /> {item.location}</small></div><span className={`status-pill ${item.status.toLowerCase()}`}>{item.status}</span><ChevronRight size={16} className="row-chevron" /></Link>)}</div><Link className="panel-bottom-link" to="/app/report-lost"><Plus size={15} /> Add another lost item</Link></section>
       <section className="panel quick-panel"><div className="panel-heading"><div><h2>Quick actions</h2><p>Little steps, big reunions.</p></div><span className="quick-spark"><Sparkles size={17} /></span></div><Link to="/app/report-lost" className="quick-action"><span className="quick-action-icon blue"><Package size={18} /></span><span><b>Report a lost item</b><small>Tell us what you’re missing</small></span><ArrowRight size={16} /></Link><Link to="/app/matches" className="quick-action"><span className="quick-action-icon purple"><Search size={18} /></span><span><b>Check possible matches</b><small>We found a few things for you</small></span><ArrowRight size={16} /></Link><Link to="/app/claims" className="quick-action"><span className="quick-action-icon gold"><ClipboardCheck size={18} /></span><span><b>Track your claims</b><small>See where things stand</small></span><ArrowRight size={16} /></Link></section></div>
     <div className="dashboard-grid lower-grid"><section className="panel"><div className="panel-heading"><div><h2>Possible matches</h2><p>These found items might be yours.</p></div><Link className="text-link" to="/app/matches">See all <ArrowRight size={14} /></Link></div><div className="match-list">{matched.slice(0, 2).map((item) => <Link className="match-row" to={`/app/item/${item.id}`} key={item.id}><img src={item.image} alt="" /><div><span className="match-percent">{item.match}% match</span><b>{item.name}</b><small><MapPin size={12} /> {item.location}</small></div><span className="match-arrow"><ArrowRight size={15} /></span></Link>)}</div></section><section className="panel notifications-panel"><div className="panel-heading"><div><h2>Recent updates</h2><p>Your latest CampusFind activity.</p></div><Link className="text-link" to="/app/notifications">All updates <ArrowRight size={14} /></Link></div>{notifications.slice(0, 3).map((n) => <div className="notification-row" key={n.id}><div className={`notification-icon ${n.icon}`}><Bell size={16} /></div><div><b>{n.title}</b><small>{n.body}</small><span>{n.time}</span></div>{n.unread && <i className="unread-dot"></i>}</div>)}</section></div></>;
 }
 
-function StaffDashboard({ user, foundItems, claims }) {
+function StaffDashboard({ user, foundItems, claims, dashboardData }) {
   const pending = claims.filter((claim) => claim.status === "Pending").length;
+  const totalFound = hasApiConfig ? (dashboardData?.stats?.totalFound ?? foundItems.length) : foundItems.length + 127;
+  const availableFound = hasApiConfig ? (dashboardData?.stats?.availableFound ?? foundItems.filter((i) => i.status === "Available").length) : foundItems.filter((i) => i.status === "Available").length + 18;
+  const returnedCount = hasApiConfig ? (dashboardData?.stats?.returnedFound ?? 0) : 27;
+  const chartData = dashboardData?.monthlyReports?.length ? dashboardData.monthlyReports : monthlyReports;
   return <><PageTitle eyebrow="STAFF WORKSPACE" title={`Welcome back, ${user.name.split(" ")[0]}`} description="Here’s how your campus lost & found is doing." action={<Link className="btn btn-primary" to="/app/add-found"><Plus size={17} /> Add found item</Link>} />
-    <div className="stat-grid"><StatCard title="Total found items" value={foundItems.length + 127} note="Items logged this semester" icon={Package} tone="blue" trend="12% this month" /><StatCard title="Available items" value={foundItems.filter((i) => i.status === "Available").length + 18} note="Waiting to be reunited" icon={Inbox} tone="violet" /><StatCard title="Claim requests" value={pending.toString().padStart(2, "0")} note="Needs your attention" icon={ClipboardCheck} tone="amber" /><StatCard title="Returned this month" value="27" note="Items back with their owners" icon={CheckCircle2} tone="green" trend="Up 8%" /></div>
-    <div className="dashboard-grid staff-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h2>Campus impact</h2><p>Found items and successful returns.</p></div><button className="select-mini">Last 6 months <ChevronDown size={14} /></button></div><div className="chart-legend"><span><i className="legend-found"></i> Found items</span><span><i className="legend-returned"></i> Returned</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={monthlyReports} margin={{ top: 10, right: 12, bottom: 0, left: -18 }}><defs><linearGradient id="foundFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#3373ee" stopOpacity={0.17} /><stop offset="95%" stopColor="#3373ee" stopOpacity={0} /></linearGradient><linearGradient id="returnedFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#30b68a" stopOpacity={0.14} /><stop offset="95%" stopColor="#30b68a" stopOpacity={0} /></linearGradient></defs><CartesianGrid stroke="#edf1f7" vertical={false} /><XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#8290a4", fontSize: 12 }} dy={10} /><YAxis axisLine={false} tickLine={false} tick={{ fill: "#8290a4", fontSize: 12 }} /><Tooltip contentStyle={{ borderRadius: 12, border: "1px solid #e8edf4", boxShadow: "0 8px 25px #1a2c4d15" }} /><Area type="monotone" dataKey="found" stroke="#3373ee" strokeWidth={2.5} fill="url(#foundFill)" /><Area type="monotone" dataKey="returned" stroke="#30b68a" strokeWidth={2.5} fill="url(#returnedFill)" /></AreaChart></ResponsiveContainer></div></section><section className="panel claim-queue"><div className="panel-heading"><div><h2>Claim requests</h2><p>A quick look at what needs review.</p></div><span className="queue-count">{pending} pending</span></div>{claims.slice(0, 3).map((claim) => <div className="queue-row" key={claim.id}><img src={claim.image} alt="" /><div><b>{claim.item}</b><small>Claim {claim.id} · {claim.submitted}</small></div><span className={`status-pill ${claim.status.toLowerCase()}`}>{claim.status}</span></div>)}<Link to="/app/manage-claims" className="panel-bottom-link">Review all claims <ArrowRight size={14} /></Link></section></div>
+    <div className="stat-grid"><StatCard title="Total found items" value={totalFound} note="Items logged in campus inventory" icon={Package} tone="blue" trend="Live" /><StatCard title="Available items" value={availableFound} note="Waiting to be reunited" icon={Inbox} tone="violet" /><StatCard title="Claim requests" value={pending.toString().padStart(2, "0")} note="Needs your attention" icon={ClipboardCheck} tone="amber" /><StatCard title="Returned items" value={returnedCount} note="Items back with their owners" icon={CheckCircle2} tone="green" trend="Updated" /></div>
+    <div className="dashboard-grid staff-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h2>Campus impact</h2><p>Found items and successful returns.</p></div><button className="select-mini">Last 6 months <ChevronDown size={14} /></button></div><div className="chart-legend"><span><i className="legend-found"></i> Found items</span><span><i className="legend-returned"></i> Returned</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartData} margin={{ top: 10, right: 12, bottom: 0, left: -18 }}><defs><linearGradient id="foundFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#3373ee" stopOpacity={0.17} /><stop offset="95%" stopColor="#3373ee" stopOpacity={0} /></linearGradient><linearGradient id="returnedFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#30b68a" stopOpacity={0.14} /><stop offset="95%" stopColor="#30b68a" stopOpacity={0} /></linearGradient></defs><CartesianGrid stroke="#edf1f7" vertical={false} /><XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#8290a4", fontSize: 12 }} dy={10} /><YAxis axisLine={false} tickLine={false} tick={{ fill: "#8290a4", fontSize: 12 }} /><Tooltip contentStyle={{ borderRadius: 12, border: "1px solid #e8edf4", boxShadow: "0 8px 25px #1a2c4d15" }} /><Area type="monotone" dataKey="found" stroke="#3373ee" strokeWidth={2.5} fill="url(#foundFill)" /><Area type="monotone" dataKey="returned" stroke="#30b68a" strokeWidth={2.5} fill="url(#returnedFill)" /></AreaChart></ResponsiveContainer></div></section><section className="panel claim-queue"><div className="panel-heading"><div><h2>Claim requests</h2><p>A quick look at what needs review.</p></div><span className="queue-count">{pending} pending</span></div>{claims.slice(0, 3).map((claim) => <div className="queue-row" key={claim.id}><img src={claim.image} alt="" /><div><b>{claim.item}</b><small>Claim {claim.id} · {claim.submitted}</small></div><span className={`status-pill ${claim.status.toLowerCase()}`}>{claim.status}</span></div>)}<Link to="/app/manage-claims" className="panel-bottom-link">Review all claims <ArrowRight size={14} /></Link></section></div>
     <section className="panel staff-recent"><div className="panel-heading"><div><h2>Recently added</h2><p>Latest items logged by your team.</p></div><Link className="text-link" to="/app/found-items">View inventory <ArrowRight size={14} /></Link></div><div className="compact-list">{foundItems.slice(0, 3).map((item) => <Link className="compact-item" to={`/app/item/${item.id}`} key={item.id}><img src={item.image} alt="" /><div className="compact-main"><b>{item.name}</b><small><MapPin size={12} /> {item.location} · {item.date}</small></div><span className={`status-pill ${item.status.toLowerCase().replace(" ", "-")}`}>{item.status}</span><ChevronRight size={16} className="row-chevron" /></Link>)}</div></section></>;
 }
 
-function ItemList({ kind, items, setItems }) {
+function ItemList({ kind, items, onDelete, onStatusChange }) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("All categories");
   const [status, setStatus] = useState("All statuses");
   const [sort, setSort] = useState("Newest first");
   const [page, setPage] = useState(1);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [remotePage, setRemotePage] = useState(null);
   const [loading, setLoading] = useState(false);
   const staff = kind === "found";
+  const statusOptions = useMemo(() => {
+    const base = staff
+      ? ["Available", "Claim pending", "Claim approved", "Returned"]
+      : ["Searching", "Matched", "Returned"];
+    return [...new Set([...base, ...items.map((i) => i.status)])];
+  }, [staff, items]);
   useEffect(() => {
     if (!hasApiConfig) return undefined;
     let active = true;
@@ -330,15 +616,30 @@ function ItemList({ kind, items, setItems }) {
       }
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [kind, page, search, category, status, sort]);
+  }, [kind, page, search, category, status, sort, refreshTick]);
   const filtered = useMemo(() => items.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()) && (category === "All categories" || item.category === category) && (status === "All statuses" || item.status === status)).sort((a, b) => sort === "Newest first" ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date)), [items, search, category, status, sort]);
   const visible = hasApiConfig ? remotePage?.items || [] : filtered.slice((page - 1) * 5, page * 5);
   const total = hasApiConfig ? remotePage?.total || 0 : filtered.length;
   const pageCount = Math.max(1, Math.ceil(total / 5));
-  const removeItem = (id) => { setItems((current) => current.filter((item) => item.id !== id)); toast.success("Item report deleted"); };
+  const removeItem = async (id) => {
+    try {
+      await onDelete(id);
+      setRefreshTick((t) => t + 1);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not delete item"));
+    }
+  };
+  const handleStatusChange = async (id, nextStatus) => {
+    try {
+      await onStatusChange?.(id, nextStatus);
+      setRefreshTick((t) => t + 1);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not update status"));
+    }
+  };
   return <><PageTitle eyebrow={staff ? "CAMPUS INVENTORY" : "YOUR REPORTS"} title={staff ? "Found items" : "My lost items"} description={staff ? "Manage items your team has found and logged." : "Keep an eye on your reports and their latest status."} action={<Link to={staff ? "/app/add-found" : "/app/report-lost"} className="btn btn-primary"><Plus size={17} /> {staff ? "Add found item" : "Report an item"}</Link>} />
-    <section className="panel table-panel"><div className="filter-toolbar"><div className="table-search"><Search size={17} /><input placeholder="Search items..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} /></div><div className="filter-controls"><label><Filter size={15} /><select value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }}><option>All categories</option>{categories.map((c) => <option key={c}>{c}</option>)}</select><ChevronDown size={13} /></label><label><SlidersHorizontal size={15} /><select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option>All statuses</option>{[...new Set(items.map((i) => i.status))].map((s) => <option key={s}>{s}</option>)}</select><ChevronDown size={13} /></label><label className="sort-filter"><select value={sort} onChange={(e) => { setSort(e.target.value); setPage(1); }}><option>Newest first</option><option>Oldest first</option></select><ChevronDown size={13} /></label></div></div>
-      <div className="table-scroll"><table className="items-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>{staff ? "FOUND AT" : "LOST AT"}</th><th>DATE</th><th>STATUS</th><th></th></tr></thead><tbody>{loading ? Array.from({ length: 5 }, (_, index) => <tr key={`skeleton-${index}`}><td colSpan="6"><div className="table-skeleton-row"><i></i><i></i><i></i></div></td></tr>) : visible.map((item) => <tr key={item.id}><td><Link to={`/app/item/${item.id}`} className="table-item"><img src={item.image} alt="" /><span><b>{item.name}</b><small>{item.id}</small></span></Link></td><td>{item.category}</td><td><span className="location-cell"><MapPin size={13} />{item.location}</span></td><td>{new Date(`${item.date}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" })}</td><td>{staff ? <select className="status-select" aria-label={`Update status for ${item.name}`} value={item.status} onChange={(event) => setItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, status: event.target.value } : entry))}>{["Available", "Claim pending", "Claim approved", "Returned"].map((value) => <option key={value}>{value}</option>)}</select> : <span className={`status-pill ${item.status.toLowerCase().replace(" ", "-")}`}>{item.status}</span>}</td><td><div className="row-actions"><Link to={`/app/item/${item.id}`} title="View item"><Eye size={16} /></Link><Link to={`/app/${staff ? "found-items" : "lost-items"}/${item.id}/edit`} title="Edit item"><Pencil size={15} /></Link><button title="Delete item" onClick={() => removeItem(item.id)}><Trash2 size={15} /></button></div></td></tr>)}</tbody></table></div>
+    <section className="panel table-panel"><div className="filter-toolbar"><div className="table-search"><Search size={17} /><input placeholder="Search items..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} /></div><div className="filter-controls"><label><Filter size={15} /><select value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }}><option>All categories</option>{categories.map((c) => <option key={c}>{c}</option>)}</select><ChevronDown size={13} /></label><label><SlidersHorizontal size={15} /><select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option>All statuses</option>{statusOptions.map((s) => <option key={s}>{s}</option>)}</select><ChevronDown size={13} /></label><label className="sort-filter"><select value={sort} onChange={(e) => { setSort(e.target.value); setPage(1); }}><option>Newest first</option><option>Oldest first</option></select><ChevronDown size={13} /></label></div></div>
+      <div className="table-scroll"><table className="items-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>{staff ? "FOUND AT" : "LOST AT"}</th><th>DATE</th><th>STATUS</th><th></th></tr></thead><tbody>{loading ? Array.from({ length: 5 }, (_, index) => <tr key={`skeleton-${index}`}><td colSpan="6"><div className="table-skeleton-row"><i></i><i></i><i></i></div></td></tr>) : visible.map((item) => <tr key={item.id}><td><Link to={`/app/item/${item.id}`} className="table-item"><img src={item.image} alt="" /><span><b>{item.name}</b><small>{item.id}</small></span></Link></td><td>{item.category}</td><td><span className="location-cell"><MapPin size={13} />{item.location}</span></td><td>{new Date(`${item.date}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" })}</td><td>{staff ? <select className="status-select" aria-label={`Update status for ${item.name}`} value={item.status} onChange={(event) => handleStatusChange(item.id, event.target.value)}>{["Available", "Claim pending", "Claim approved", "Returned"].map((value) => <option key={value}>{value}</option>)}</select> : <span className={`status-pill ${item.status.toLowerCase().replace(" ", "-")}`}>{item.status}</span>}</td><td><div className="row-actions"><Link to={`/app/item/${item.id}`} title="View item"><Eye size={16} /></Link><Link to={`/app/${staff ? "found-items" : "lost-items"}/${item.id}/edit`} title="Edit item"><Pencil size={15} /></Link><button title="Delete item" onClick={() => removeItem(item.id)}><Trash2 size={15} /></button></div></td></tr>)}</tbody></table></div>
       {!loading && visible.length === 0 && <EmptyState icon={Search} title="No items found" text="Try adjusting your search or filters to find what you’re looking for." />}
       <div className="table-footer"><span>Showing <b>{total ? (page - 1) * 5 + 1 : 0}–{Math.min(page * 5, total)}</b> of <b>{total}</b> items</span><div className="pagination"><button disabled={page === 1} onClick={() => setPage((p) => Math.max(1, p - 1))}><ChevronLeft size={16} /></button><span>Page {page} of {pageCount}</span><button disabled={page >= pageCount} onClick={() => setPage((p) => p + 1)}><ChevronRight size={16} /></button></div></div>
     </section><div className="info-note"><ShieldCheck size={17} /><span><b>Your information is private.</b> Only you and campus staff can see your report details.</span><button onClick={() => toast("Learn more about privacy at CampusFind")}>Learn about privacy <ArrowRight size={13} /></button></div>
@@ -349,29 +650,73 @@ function ItemForm({ kind, onSubmit, onUpdate, items = [] }) {
   const lost = kind === "lost";
   const { id } = useParams();
   const navigate = useNavigate();
-  const item = items.find((entry) => entry.id === id);
+  const existingItem = items.find((entry) => entry.id === id);
+  const [loadedItem, setLoadedItem] = useState(existingItem || null);
+  const [loadingItem, setLoadingItem] = useState(Boolean(id && !existingItem && hasApiConfig));
+  const item = existingItem || loadedItem;
   const [preview, setPreview] = useState(item?.image || "");
   const [secretAnswer, setSecretAnswer] = useState(item?.secretAnswer || "");
+  const [uploadingImage, setUploadingImage] = useState(false);
   const schema = z.object({ name: z.string().min(2, "Enter an item name"), category: z.string().min(1, "Choose a category"), description: z.string().min(12, "Add at least a little more detail"), brand: z.string().optional(), colour: z.string().min(2, "Enter a colour"), location: z.string().min(2, "Enter a location"), date: z.string().min(1, "Choose a date"), time: z.string().optional(), contact: lost ? z.string().min(6, "Add contact information") : z.string().optional(), storage: !lost ? z.string().min(2, "Add a storage location") : z.string().optional(), secretQuestion: !lost ? z.string().min(4, "Add a verification question") : z.string().optional() });
-  const { register, handleSubmit, formState: { errors, isSubmitting } } = useForm({ resolver: zodResolver(schema), defaultValues: item ? { ...item, contact: item.contact || "", storage: item.storage || "", time: item.time || "" } : {} });
-  const handleImage = (event) => {
+  const { register, handleSubmit, reset, formState: { errors, isSubmitting } } = useForm({ resolver: zodResolver(schema), defaultValues: item ? { ...item, contact: item.contact || "", storage: item.storage || "", time: item.time || "" } : {} });
+  useEffect(() => {
+    if (!id || existingItem || !hasApiConfig) return undefined;
+    let active = true;
+    setLoadingItem(true);
+    fetchItemById(id)
+      .then((fetched) => {
+        if (!active) return;
+        setLoadedItem(fetched);
+        setPreview(fetched.image || "");
+        reset({ ...fetched, contact: fetched.contact || "", storage: fetched.storage || "", time: fetched.time || "" });
+      })
+      .catch(() => {
+        if (active) setLoadedItem(null);
+      })
+      .finally(() => { if (active) setLoadingItem(false); });
+    return () => { active = false; };
+  }, [id, existingItem, reset]);
+  const handleImage = async (event) => {
     const file = event.target.files?.[0];
-    if (file) { if (!file.type.startsWith("image/")) return toast.error("Choose an image file"); if (file.size > 5 * 1024 * 1024) return toast.error("Image must be smaller than 5MB"); setPreview(URL.createObjectURL(file)); }
+    if (!file) return;
+    if (!file.type.startsWith("image/")) return toast.error("Choose an image file");
+    if (file.size > 5 * 1024 * 1024) return toast.error("Image must be smaller than 5MB");
+    if (hasApiConfig) {
+      setUploadingImage(true);
+      try {
+        const url = await uploadImageFile(file);
+        setPreview(url);
+        toast.success("Photo uploaded");
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not upload photo"));
+      } finally {
+        setUploadingImage(false);
+      }
+      return;
+    }
+    setPreview(URL.createObjectURL(file));
   };
-  const submit = (values) => {
-    if (!lost && !secretAnswer.trim()) return toast.error("Add the secret answer used for verification");
-    const changes = { ...values, image: preview || undefined, secretAnswer };
-    if (item && onUpdate) { onUpdate(item.id, changes); navigate(`/app/${lost ? "lost-items" : "found-items"}`); }
-    else {
-      onSubmit(changes);
+  const submit = async (values) => {
+    if (!lost && !id && !secretAnswer.trim()) return toast.error("Add the secret answer used for verification");
+    const changes = { ...values, image: preview || undefined };
+    if (secretAnswer.trim()) changes.secretAnswer = secretAnswer.trim();
+    try {
+      if (item && onUpdate) {
+        await onUpdate(item.id, changes);
+      } else {
+        await onSubmit(changes);
+      }
       navigate(`/app/${lost ? "lost-items" : "found-items"}`);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not save item"));
     }
   };
+  if (loadingItem) return <EmptyState icon={Clock3} title="Loading item..." text="Fetching item details from the server." />;
   if (id && !item) return <EmptyState icon={Search} title="Item not found" text="This listing may have been removed or is no longer available." />;
   return <><PageTitle eyebrow={lost ? "HELP US BRING IT HOME" : "CAMPUS INVENTORY"} title={item ? "Edit item details" : lost ? "Report a lost item" : "Add a found item"} description={lost ? "The more details you share, the better chance we have of finding a match." : "Log the details so the right person can find their way back to it."} /><form className="item-form-layout" onSubmit={handleSubmit(submit)}><div className="form-column"><section className="panel form-panel"><div className="form-section-heading"><span className="form-step">01</span><div><h2>Tell us about the item</h2><p>A few details make a big difference.</p></div></div><div className="form-grid"><FormField label="Item name" required error={errors.name?.message} placeholder="e.g. Blue Hydro Flask" {...register("name")} /><FormField label="Category" required error={errors.category?.message} select options={categories} placeholder="Select a category" {...register("category")} /><FormField label="Brand" placeholder="e.g. Hydro Flask" {...register("brand")} /><FormField label="Colour" required error={errors.colour?.message} placeholder="e.g. Ocean blue" {...register("colour")} /><FormField label={lost ? "Location lost" : "Location found"} required error={errors.location?.message} placeholder="Where was it last seen?" icon={<MapPin size={15} />} {...register("location")} /><FormField label={lost ? "Date lost" : "Date found"} required error={errors.date?.message} type="date" {...register("date")} /><FormField label="Approximate time" type="time" {...register("time")} /><FormField label={lost ? "Contact information" : "Storage location"} required error={lost ? errors.contact?.message : errors.storage?.message} placeholder={lost ? "Email or phone number" : "e.g. Student Services, shelf A3"} {...register(lost ? "contact" : "storage")} /><div className="form-field full-span"><label>Description <span className="required">*</span></label><textarea rows="4" placeholder="Add any details that could help identify this item..." {...register("description")}></textarea>{errors.description && <small className="field-error">{errors.description.message}</small>}</div></div></section>
-      {!lost && <section className="panel form-panel"><div className="form-section-heading"><span className="form-step">02</span><div><h2>Set up verification</h2><p>Only the real owner should know the answer.</p></div><span className="private-badge"><ShieldCheck size={14} /> Private</span></div><FormField label="Secret question" required error={errors.secretQuestion?.message} placeholder="e.g. What sticker is on the back?" {...register("secretQuestion")} /><div className="form-field"><label>Secret answer <span className="required">*</span></label><input value={secretAnswer} onChange={(e) => setSecretAnswer(e.target.value)} placeholder="Enter the answer only the owner would know" /><small>Never share this answer with claimants.</small></div></section>}
+      {!lost && <section className="panel form-panel"><div className="form-section-heading"><span className="form-step">02</span><div><h2>Set up verification</h2><p>Only the real owner should know the answer.</p></div><span className="private-badge"><ShieldCheck size={14} /> Private</span></div><FormField label="Secret question" required error={errors.secretQuestion?.message} placeholder="e.g. What sticker is on the back?" {...register("secretQuestion")} /><div className="form-field"><label>Secret answer {!id && <span className="required">*</span>}</label><input value={secretAnswer} onChange={(e) => setSecretAnswer(e.target.value)} placeholder={id ? "Leave blank to keep existing answer" : "Enter the answer only the owner would know"} /><small>Never share this answer with claimants.</small></div></section>}
       {lost && <section className="panel form-panel"><div className="form-section-heading"><span className="form-step">02</span><div><h2>Where can we reach you?</h2><p>We’ll only share this if there’s a likely match.</p></div><span className="private-badge"><ShieldCheck size={14} /> Private</span></div><div className="contact-hint"><LockKeyhole size={17} /><span><b>Your contact info stays private</b><small>CampusFind never displays your email or phone publicly.</small></span></div></section>}</div>
-      <aside className="form-aside"><section className="panel upload-panel"><div className="form-section-heading"><span className={`form-step ${lost ? "" : "step-two"}`}>03</span><div><h2>Add a photo</h2><p>Photos help items stand out.</p></div></div><label className={`upload-box ${preview ? "has-preview" : ""}`}>{preview ? <img src={preview} alt="Item preview" /> : <><span className="upload-icon"><ImagePlus size={21} /></span><b>Drop a photo here</b><span>or <u>browse files</u></span><small>PNG, JPG up to 5MB</small></>}<input type="file" accept="image/*" onChange={handleImage} /></label>{preview && <button className="remove-photo" type="button" onClick={() => setPreview("")}><Trash2 size={14} /> Remove photo</button>}</section><div className="form-tip"><Sparkles size={17} /><div><b>Pro tip</b><p>Include a unique feature or small mark — it can make all the difference in a match.</p></div></div><div className="form-actions"><button type="button" className="btn btn-outline full-width" onClick={() => navigate(-1)}>Cancel</button><button type="submit" className="btn btn-primary full-width" disabled={isSubmitting}>{item ? "Save changes" : lost ? "Submit lost report" : "Add found item"} <ArrowRight size={16} /></button><small><ShieldCheck size={13} /> Your information is safe with us</small></div></aside></form></>;
+      <aside className="form-aside"><section className="panel upload-panel"><div className="form-section-heading"><span className={`form-step ${lost ? "" : "step-two"}`}>03</span><div><h2>Add a photo</h2><p>Photos help items stand out.</p></div></div><label className={`upload-box ${preview ? "has-preview" : ""}`}>{preview ? <img src={preview} alt="Item preview" /> : <><span className="upload-icon"><ImagePlus size={21} /></span><b>{uploadingImage ? "Uploading photo..." : "Drop a photo here"}</b><span>or <u>browse files</u></span><small>PNG, JPG up to 5MB</small></>}<input type="file" accept="image/*" onChange={handleImage} disabled={uploadingImage} /></label>{preview && <button className="remove-photo" type="button" onClick={() => setPreview("")}><Trash2 size={14} /> Remove photo</button>}</section><div className="form-tip"><Sparkles size={17} /><div><b>Pro tip</b><p>Include a unique feature or small mark — it can make all the difference in a match.</p></div></div><div className="form-actions"><button type="button" className="btn btn-outline full-width" onClick={() => navigate(-1)}>Cancel</button><button type="submit" className="btn btn-primary full-width" disabled={isSubmitting || uploadingImage}>{item ? "Save changes" : lost ? "Submit lost report" : "Add found item"} <ArrowRight size={16} /></button><small><ShieldCheck size={13} /> Your information is safe with us</small></div></aside></form></>;
 }
 
 const FormField = forwardRef(function FormField({ label, required, error, select, options = [], placeholder, icon, ...props }, ref) {
@@ -387,51 +732,80 @@ function Claims({ claims }) {
   return <><PageTitle eyebrow="YOUR CLAIMS" title="My claims" description="Track the items you’ve asked to claim and see what happens next." /><div className="claim-stats"><div><span className="claim-stat-icon amber"><Clock3 size={17} /></span><b>{claims.filter((c) => c.status === "Pending").length}</b><small>Pending</small></div><div><span className="claim-stat-icon green"><CheckCircle2 size={17} /></span><b>{claims.filter((c) => c.status === "Approved").length}</b><small>Approved</small></div><div><span className="claim-stat-icon blue"><Package size={17} /></span><b>{claims.filter((c) => c.status === "Completed").length}</b><small>Completed</small></div></div><section className="panel claims-panel"><div className="panel-heading"><div><h2>All claims</h2><p>Your claim history and verification status.</p></div><span className="subtle-count">{claims.length} total</span></div>{claims.map((claim) => <div className="claim-card-row" key={claim.id}><img src={claim.image} alt="" /><div className="claim-card-info"><b>{claim.item}</b><small>Claim {claim.id} · Submitted {claim.submitted}</small></div><div className="verification-col"><span className={`status-pill ${claim.status.toLowerCase()}`}>{claim.status}</span><small><ShieldCheck size={12} /> {claim.verification}</small></div><Link className="icon-outline" to={`/app/item/${claim.itemId}`}><ArrowRight size={15} /></Link></div>)}{claims.length === 0 && <EmptyState icon={ClipboardCheck} title="No claims yet" text="When you request an item, you can follow its status here." />}</section><div className="info-note"><ShieldCheck size={17} /><span><b>Every claim is verified.</b> Campus staff may ask questions only the item’s owner can answer.</span></div></>;
 }
 
-function ManageClaims({ claims, setClaims, setFoundItems }) {
+function ManageClaims({ claims, onUpdateClaim }) {
   const [selected, setSelected] = useState(null);
-  const update = (claim, status) => {
-    setClaims((items) => items.map((item) => item.id === claim.id ? { ...item, status, verification: status === "Rejected" ? "Review complete" : "Verified" } : item));
-    const itemStatus = status === "Approved" ? "Claim approved" : status === "Completed" ? "Returned" : "Available";
-    setFoundItems((items) => items.map((item) => item.id === claim.itemId ? { ...item, status: itemStatus } : item));
+  const update = async (claim, status) => {
+    await onUpdateClaim(claim, status);
     setSelected(null);
-    toast.success(`Claim ${status.toLowerCase()}`);
   };
   return <><PageTitle eyebrow="STAFF WORKSPACE" title="Manage claims" description="Review claimant details, verify ownership, and update claim status." /><div className="manage-banner"><span><ClipboardCheck size={18} /></span><div><b>{claims.filter((c) => c.status === "Pending").length} claims need your attention</b><small>Take a moment to check each claim carefully before making a decision.</small></div></div><section className="panel claims-panel"><div className="panel-heading"><div><h2>Incoming claims</h2><p>Review and update claim requests from students.</p></div><span className="subtle-count">{claims.length} claims</span></div>{claims.map((claim) => <div className="manage-claim-row" key={claim.id}><img src={claim.image} alt="" /><div className="claim-card-info"><b>{claim.item}</b><small>{claim.id} · Submitted {claim.submitted}</small></div><span className={`status-pill ${claim.status.toLowerCase()}`}>{claim.status}</span><div className="manage-claim-actions"><button className="btn btn-outline btn-sm" onClick={() => setSelected(claim)}><Eye size={14} /> Review</button>{claim.status === "Pending" && <><button className="icon-approve" onClick={() => update(claim, "Approved")} aria-label="Approve claim"><Check size={15} /></button><button className="icon-reject" onClick={() => update(claim, "Rejected")} aria-label="Reject claim"><X size={15} /></button></>}{claim.status === "Approved" && <button className="btn btn-outline btn-sm" onClick={() => update(claim, "Completed")}><CheckCheck size={14} /> Mark returned</button>}</div></div>)}{claims.length === 0 && <EmptyState icon={Inbox} title="No incoming claims" text="New requests from students will appear here." />}</section>
-    {selected && <div className="modal-backdrop" onClick={() => setSelected(null)}><div className="review-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setSelected(null)}><X size={18} /></button><span className="eyebrow">CLAIM REVIEW · {selected.id}</span><h2>{selected.item}</h2><p>Review the claim and verify item ownership with the student.</p><div className="verification-box"><ShieldCheck size={18} /><div><b>Secret question</b><small>Ask the claimant to describe a unique feature not visible in the listing.</small></div></div><div className="claim-review-meta"><div><small>STUDENT</small><b>Jordan Lee · jordan.lee@campus.edu</b></div><div><small>CLAIM SUBMITTED</small><b>{selected.submitted}</b></div><div><small>ITEM</small><b>{selected.item} · {selected.itemId}</b></div></div><div className="review-actions"><button className="btn btn-outline" onClick={() => update(selected, "Rejected")}><X size={15} /> Reject claim</button><button className="btn btn-primary" onClick={() => update(selected, "Approved")}><Check size={15} /> Approve claim</button></div></div></div>}
+    {selected && <div className="modal-backdrop" onClick={() => setSelected(null)}><div className="review-modal" onClick={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setSelected(null)}><X size={18} /></button><span className="eyebrow">CLAIM REVIEW · {selected.id}</span><h2>{selected.item}</h2><p>Review the claim and verify item ownership with the student.</p><div className="verification-box"><ShieldCheck size={18} /><div><b>Secret question</b><small>{selected.secretQuestion || "Ask the claimant to describe a unique feature not visible in the listing."}</small></div></div><div className="claim-review-meta"><div><small>STUDENT</small><b>{selected.claimantName || "Jordan Lee"}{selected.claimantEmail ? ` · ${selected.claimantEmail}` : ""}</b></div><div><small>CLAIM SUBMITTED</small><b>{selected.submitted}</b></div><div><small>ITEM</small><b>{selected.item} · {selected.itemId}</b></div></div><div className="review-actions"><button className="btn btn-outline" onClick={() => update(selected, "Rejected")}><X size={15} /> Reject claim</button><button className="btn btn-primary" onClick={() => update(selected, "Approved")}><Check size={15} /> Approve claim</button></div></div></div>}
   </>;
 }
 
 function ItemDetails({ items, onClaim }) {
   const { id } = useParams();
-  const item = items.find((entry) => entry.id === id);
+  const cachedItem = items.find((entry) => entry.id === id);
+  const [fetchedItem, setFetchedItem] = useState(null);
+  const [loading, setLoading] = useState(Boolean(!cachedItem && hasApiConfig));
+  useEffect(() => {
+    if (cachedItem || !hasApiConfig) return undefined;
+    let active = true;
+    setLoading(true);
+    fetchItemById(id)
+      .then((entry) => { if (active) setFetchedItem(entry); })
+      .catch(() => { if (active) setFetchedItem(null); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [id, cachedItem]);
+  const item = cachedItem || fetchedItem;
+  if (loading) return <EmptyState icon={Clock3} title="Loading item..." text="Fetching item details from the server." />;
   if (!item) return <EmptyState icon={Search} title="Item not found" text="This listing may have been removed or is no longer available." />;
-  const found = item.id.startsWith("F-");
-  return <><Link className="back-link details-back" to={found ? "/app/matches" : "/app/lost-items"}><ArrowLeft size={15} /> Back to {found ? "matches" : "items"}</Link><div className="details-layout"><div className="details-image"><img src={item.image} alt={item.name} /><span className={`status-pill ${item.status.toLowerCase().replace(" ", "-")}`}>{item.status}</span></div><div className="details-content"><span className="eyebrow">{found ? "FOUND ITEM" : "LOST ITEM"} · {item.id}</span><h1>{item.name}</h1><p className="details-description">{item.description}</p><div className="details-facts"><div><MapPin size={17} /><span><small>{found ? "FOUND AT" : "LAST SEEN AT"}</small><b>{item.location}</b></span></div><div><CalendarDays size={17} /><span><small>{found ? "DATE FOUND" : "DATE LOST"}</small><b>{new Date(`${item.date}T12:00:00`).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}</b></span></div><div><Package size={17} /><span><small>CATEGORY</small><b>{item.category}</b></span></div><div><Circle size={17} /><span><small>COLOUR / BRAND</small><b>{item.colour} · {item.brand || "Not specified"}</b></span></div></div>{found && item.match > 0 && <div className="details-match"><span className="match-score"><Sparkles size={13} /> {item.match}% match</span><div><b>Looks like a strong match</b><small>Based on your item description, colour, and location.</small></div></div>}{found ? <button className="btn btn-primary" onClick={() => onClaim(item)}><HandHelping size={16} /> Submit a claim <ArrowRight size={15} /></button> : <Link to="/app/lost-items" className="btn btn-outline"><Pencil size={15} /> Edit report</Link>}<div className="details-safety"><ShieldCheck size={17} /><span><b>Stay safe</b><small>Campus staff help coordinate every return. Never share sensitive information publicly.</small></span></div></div></div></>;
+  const found = item.kind ? item.kind === "found" : item.id.startsWith("F-");
+  return <><Link className="back-link details-back" to={found ? "/app/matches" : "/app/lost-items"}><ArrowLeft size={15} /> Back to {found ? "matches" : "items"}</Link><div className="details-layout"><div className="details-image"><img src={item.image} alt={item.name} /><span className={`status-pill ${item.status.toLowerCase().replace(" ", "-")}`}>{item.status}</span></div><div className="details-content"><span className="eyebrow">{found ? "FOUND ITEM" : "LOST ITEM"} · {item.id}</span><h1>{item.name}</h1><p className="details-description">{item.description}</p><div className="details-facts"><div><MapPin size={17} /><span><small>{found ? "FOUND AT" : "LAST SEEN AT"}</small><b>{item.location}</b></span></div><div><CalendarDays size={17} /><span><small>{found ? "DATE FOUND" : "DATE LOST"}</small><b>{new Date(`${item.date}T12:00:00`).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}</b></span></div><div><Package size={17} /><span><small>CATEGORY</small><b>{item.category}</b></span></div><div><Circle size={17} /><span><small>COLOUR / BRAND</small><b>{item.colour} · {item.brand || "Not specified"}</b></span></div></div>{found && item.match > 0 && <div className="details-match"><span className="match-score"><Sparkles size={13} /> {item.match}% match</span><div><b>Looks like a strong match</b><small>Based on your item description, colour, and location.</small></div></div>}{found ? <button className="btn btn-primary" onClick={() => onClaim(item)}><HandHelping size={16} /> Submit a claim <ArrowRight size={15} /></button> : <Link to={`/app/lost-items/${item.id}/edit`} className="btn btn-outline"><Pencil size={15} /> Edit report</Link>}<div className="details-safety"><ShieldCheck size={17} /><span><b>Stay safe</b><small>Campus staff help coordinate every return. Never share sensitive information publicly.</small></span></div></div></div></>;
 }
 
-function Notifications({ items, setItems }) {
-  const markAll = () => { setItems((current) => current.map((item) => ({ ...item, unread: false }))); toast.success("All notifications marked as read"); };
-  return <><PageTitle eyebrow="YOUR ACTIVITY" title="Notifications" description="A little update whenever something changes." action={<button className="btn btn-outline" onClick={markAll}><CheckCheck size={16} /> Mark all as read</button>} /><div className="notifications-layout"><section className="panel notifications-list"><div className="panel-heading"><div><h2>All updates</h2><p>Here’s what’s new in your CampusFind workspace.</p></div><span className="subtle-count">{items.filter((n) => n.unread).length} unread</span></div>{items.map((item) => <article className={`notification-full-row ${item.unread ? "is-unread" : ""}`} key={item.id}><div className={`notification-icon ${item.icon}`}><Bell size={17} /></div><div className="notification-full-content"><b>{item.title}</b><p>{item.body}</p><small><Clock3 size={12} /> {item.time}</small></div>{item.unread && <button className="mark-read" onClick={() => setItems((current) => current.map((n) => n.id === item.id ? { ...n, unread: false } : n))} title="Mark as read"><Check size={15} /></button>}</article>)}{items.length === 0 && <EmptyState icon={Bell} title="You’re all caught up" text="We’ll let you know when there’s something new." />}</section><aside className="panel notification-tip"><span className="tip-icon"><Bell size={18} /></span><h3>Stay in the loop</h3><p>Match alerts and claim updates help you reunite with your belongings faster.</p><div className="notification-pref"><span><Mail size={15} /> Email notifications</span><span className="toggle-on"><i></i></span></div><div className="notification-pref"><span><Bell size={15} /> In-app notifications</span><span className="toggle-on"><i></i></span></div><Link to="/app/profile" className="text-link">Manage preferences <ArrowRight size={14} /></Link></aside></div></>;
+function Notifications({ items, onMarkRead, onMarkAll }) {
+  return <><PageTitle eyebrow="YOUR ACTIVITY" title="Notifications" description="A little update whenever something changes." action={<button className="btn btn-outline" onClick={onMarkAll}><CheckCheck size={16} /> Mark all as read</button>} /><div className="notifications-layout"><section className="panel notifications-list"><div className="panel-heading"><div><h2>All updates</h2><p>Here’s what’s new in your CampusFind workspace.</p></div><span className="subtle-count">{items.filter((n) => n.unread).length} unread</span></div>{items.map((item) => <article className={`notification-full-row ${item.unread ? "is-unread" : ""}`} key={item.id}><div className={`notification-icon ${item.icon}`}><Bell size={17} /></div><div className="notification-full-content"><b>{item.title}</b><p>{item.body}</p><small><Clock3 size={12} /> {item.time}</small></div>{item.unread && <button className="mark-read" onClick={() => onMarkRead(item.id)} title="Mark as read"><Check size={15} /></button>}</article>)}{items.length === 0 && <EmptyState icon={Bell} title="You’re all caught up" text="We’ll let you know when there’s something new." />}</section><aside className="panel notification-tip"><span className="tip-icon"><Bell size={18} /></span><h3>Stay in the loop</h3><p>Match alerts and claim updates help you reunite with your belongings faster.</p><div className="notification-pref"><span><Mail size={15} /> Email notifications</span><span className="toggle-on"><i></i></span></div><div className="notification-pref"><span><Bell size={15} /> In-app notifications</span><span className="toggle-on"><i></i></span></div><Link to="/app/profile" className="text-link">Manage preferences <ArrowRight size={14} /></Link></aside></div></>;
 }
 
-function Profile({ user, setUser }) {
+function Profile({ user, onSaveProfile }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(user.name);
   const [phone, setPhone] = useState(user.phone || "");
   const [avatar, setAvatar] = useState(user.avatar || "");
-  const save = (event) => { event.preventDefault(); if (!name.trim()) return toast.error("Name cannot be empty"); const next = { ...user, name: name.trim(), phone }; setUser(next); localStorage.setItem("campusfind-user", JSON.stringify(next)); setEditing(false); toast.success("Profile updated"); };
-  const uploadAvatar = (event) => {
+  const save = async (event) => {
+    event.preventDefault();
+    if (!name.trim()) return toast.error("Name cannot be empty");
+    try {
+      await onSaveProfile({ name: name.trim(), phone });
+      setEditing(false);
+      toast.success("Profile updated");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not update profile"));
+    }
+  };
+  const uploadAvatar = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
     if (!file.type.startsWith("image/")) return toast.error("Choose an image file");
     if (file.size > 2 * 1024 * 1024) return toast.error("Profile photo must be smaller than 2MB");
+    if (hasApiConfig) {
+      try {
+        const url = await uploadImageFile(file);
+        setAvatar(url);
+        await onSaveProfile({ avatar: url });
+        toast.success("Profile photo updated");
+      } catch (error) {
+        toast.error(getErrorMessage(error, "Could not update profile photo"));
+      }
+      return;
+    }
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       if (typeof reader.result !== "string") return toast.error("Could not read this image");
-      const next = { ...user, avatar: reader.result };
       setAvatar(reader.result);
-      setUser(next);
-      localStorage.setItem("campusfind-user", JSON.stringify(next));
+      await onSaveProfile({ avatar: reader.result });
       toast.success("Profile photo updated");
     };
     reader.onerror = () => toast.error("Could not read this image");
